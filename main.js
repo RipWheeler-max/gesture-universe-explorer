@@ -196,7 +196,7 @@ async function startTrackingFlow() {
         return;
     }
 
-    // 1. 先请求摄像头并显示实时画面，避免黑框等待
+    // 1. 先请求摄像头并启动识别循环（画布仅保留手部关节线条）
     updateLoading('正在请求摄像头权限...');
     permissionHintTimer = setTimeout(() => {
         updateLoading('等待摄像头权限中，请在浏览器地址栏或弹窗中点击“允许”');
@@ -397,9 +397,9 @@ function startFrameLoop() {
         if (videoElement.readyState >= 2 && videoElement.videoWidth > 0) {
             syncCanvasSize();
 
-            // 模型就绪前先直接渲染实时摄像头画面，方便用户确认取景和光线
+            // 模型就绪前保持纯深色背景（仅保留关节线条风格，不显示人脸和手部画面）
             if (!isModelReady || !handsInstance) {
-                drawCameraFrame(videoElement);
+                clearSkeletonCanvas();
             } else if (!isProcessingFrame && videoElement.currentTime !== lastVideoTime) {
                 lastVideoTime = videoElement.currentTime;
                 isProcessingFrame = true;
@@ -410,7 +410,7 @@ function startFrameLoop() {
                     .catch((err) => {
                         consecutiveSendErrors++;
                         console.error('手势帧处理异常:', err);
-                        drawCameraFrame(videoElement);
+                        clearSkeletonCanvas();
                         if (consecutiveSendErrors >= 10) {
                             setStatus(handStatus, '识别异常 · 请重试', 'error');
                             if (retryCameraBtn) retryCameraBtn.classList.add('visible');
@@ -480,22 +480,17 @@ function handleTrackingError(error) {
 }
 
 // ==================== 手部检测结果 ====================
-function drawCameraFrame(imageSource) {
+function clearSkeletonCanvas() {
     canvasCtx.save();
     canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
-    if (imageSource) {
-        canvasCtx.drawImage(imageSource, 0, 0, canvasElement.width, canvasElement.height);
-        canvasCtx.fillStyle = 'rgba(2, 3, 10, 0.24)';
-    } else {
-        canvasCtx.fillStyle = 'rgba(2, 3, 10, 0.56)';
-    }
+    canvasCtx.fillStyle = 'rgba(2, 3, 10, 0.56)';
     canvasCtx.fillRect(0, 0, canvasElement.width, canvasElement.height);
     canvasCtx.restore();
 }
 
 function onHandResults(results) {
     isFirstResultReceived = true;
-    drawCameraFrame(results && results.image ? results.image : videoElement);
+    clearSkeletonCanvas();
 
     canvasCtx.save();
 
