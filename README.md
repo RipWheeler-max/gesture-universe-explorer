@@ -2,6 +2,8 @@
 
 一个使用手势控制的 3D 宇宙探索网页应用。
 
+> **在线预览**：[https://ripwheeler-max.github.io/gesture-universe-explorer/](https://ripwheeler-max.github.io/gesture-universe-explorer/)（需允许浏览器使用摄像头权限）
+
 ## 功能特点
 
 - 🎮 **手势控制**：通过摄像头识别最多两只手来控制 3D 宇宙场景
@@ -46,6 +48,7 @@
 ├── server.js           # 本地静态服务器
 ├── start.html          # 跳转到主页面的兼容入口
 ├── vercel.json         # Vercel 静态站点配置
+├── LICENSE             # MIT 许可证
 ├── .gitignore          # Git 忽略规则
 └── README.md           # 说明文档
 ```
@@ -181,7 +184,11 @@ const galaxyParticleCount = 10000;
 
 ## 部署
 
-项目是静态站点，可直接部署到 Vercel：
+项目是静态站点，已通过 **GitHub Pages** 提供在线预览：
+
+- https://ripwheeler-max.github.io/gesture-universe-explorer/
+
+也可以直接部署到 Vercel：
 
 ```bash
 vercel --prod
