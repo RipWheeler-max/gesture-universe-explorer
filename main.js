@@ -9,6 +9,7 @@ const videoElement = document.getElementById('webcam');
 const canvasElement = document.getElementById('output_canvas');
 const canvasCtx = canvasElement.getContext('2d');
 const loadingScreen = document.getElementById('loading-screen');
+const loadingTitle = document.getElementById('loading-title');
 const loadingMessage = document.getElementById('loading-message');
 
 const cameraStatus = document.getElementById('camera-status');
@@ -17,10 +18,42 @@ const grabStatus = document.getElementById('grab-status');
 const zoomLevelDisplay = document.getElementById('zoom-level');
 const rotationSpeedDisplay = document.getElementById('rotation-speed');
 const fpsCounter = document.getElementById('fps-counter');
+const loadingActions = document.getElementById('loading-actions');
+const loadingRetryBtn = document.getElementById('loading-retry-btn');
+const loadingSkipBtn = document.getElementById('loading-skip-btn');
+const retryCameraBtn = document.getElementById('retry-camera-btn');
+
+// MediaPipe 固定版本与多 CDN 回退
+const MEDIAPIPE_HANDS_VERSION = '0.4.1675469240';
+const MEDIAPIPE_DRAWING_VERSION = '0.3.1675466124';
+const MEDIAPIPE_CDN_BASES = [
+    'https://cdn.jsdelivr.net/npm',
+    'https://fastly.jsdelivr.net/npm',
+    'https://unpkg.com'
+];
+
+const FALLBACK_HAND_CONNECTIONS = [
+    [0, 1], [1, 2], [2, 3], [3, 4],
+    [0, 5], [5, 6], [6, 7], [7, 8],
+    [5, 9], [9, 10], [10, 11], [11, 12],
+    [9, 13], [13, 14], [14, 15], [15, 16],
+    [13, 17], [0, 17], [17, 18], [18, 19], [19, 20]
+];
 
 // ==================== 全局状态 ====================
 let universeScene = null;
+let handsInstance = null;
+let activeStream = null;
 let isHandDetected = false;
+let isModelReady = false;
+let isFirstResultReceived = false;
+let isProcessingFrame = false;
+let isLoopRunning = false;
+let loopRafId = null;
+let lastVideoTime = -1;
+let consecutiveSendErrors = 0;
+let activeHandsCdnBase = null;
+let permissionHintTimer = null;
 
 // 手部数据
 let currentLandmarks = null;
@@ -75,72 +108,396 @@ let lastFpsTime = performance.now();
 
 // ==================== 初始化 ====================
 async function init() {
+    bindUiActions();
     try {
         updateLoading('正在创建 3D 宇宙场景...');
         universeScene = new UniverseScene(universeContainer);
         universeScene.start();
         updateFps();
-        await delay(300);
+        await delay(200);
 
         if (new URLSearchParams(window.location.search).get('demo') === '1') {
-            cameraStatus.textContent = '演示模式';
-            cameraStatus.classList.add('warning');
-            handStatus.textContent = '未启用摄像头';
-            grabStatus.textContent = '3D 场景预览';
+            setStatus(cameraStatus, '演示模式', 'warning');
+            setStatus(handStatus, '未启用摄像头', '');
+            setStatus(grabStatus, '3D 场景预览', '');
             loadingScreen.classList.add('hidden');
             return;
         }
 
-        updateLoading('正在加载手部识别模型...');
-        await initMediaPipe();
+        await startTrackingFlow();
     } catch (error) {
         console.error('初始化失败:', error);
-        updateLoading('失败: ' + error.message);
-        setTimeout(() => loadingScreen.classList.add('hidden'), 2000);
+        handleTrackingError(error);
     }
 }
 
-// ==================== MediaPipe 初始化 ====================
-async function initMediaPipe() {
-    canvasElement.width = 640;
-    canvasElement.height = 480;
+function bindUiActions() {
+    if (loadingSkipBtn) {
+        loadingSkipBtn.addEventListener('click', () => {
+            loadingScreen.classList.add('hidden');
+        });
+    }
+    if (loadingRetryBtn) {
+        loadingRetryBtn.addEventListener('click', () => {
+            startTrackingFlow();
+        });
+    }
+    if (retryCameraBtn) {
+        retryCameraBtn.addEventListener('click', () => {
+            startTrackingFlow();
+        });
+    }
+}
 
-    const hands = new Hands({
-        locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+function setStatus(element, text, stateClass) {
+    if (!element) return;
+    element.textContent = text;
+    element.classList.remove('active', 'warning', 'error');
+    if (stateClass) element.classList.add(stateClass);
+}
+
+function showRetryControls(show) {
+    if (retryCameraBtn) retryCameraBtn.classList.toggle('visible', show);
+    if (loadingActions) loadingActions.classList.toggle('visible', show);
+}
+
+function clearPermissionHintTimer() {
+    if (permissionHintTimer) {
+        clearTimeout(permissionHintTimer);
+        permissionHintTimer = null;
+    }
+}
+
+// ==================== 摄像头与 MediaPipe 初始化 ====================
+async function startTrackingFlow() {
+    stopTracking();
+    showRetryControls(false);
+    isModelReady = false;
+    isFirstResultReceived = false;
+    consecutiveSendErrors = 0;
+
+    setStatus(cameraStatus, '正在请求权限...', '');
+    setStatus(handStatus, '准备加载模型...', 'warning');
+    setStatus(grabStatus, '待命', '');
+    loadingScreen.classList.remove('hidden', 'is-error');
+    if (loadingTitle) loadingTitle.textContent = '正在初始化宇宙探索器';
+
+    if (!window.isSecureContext) {
+        const err = new Error('浏览器要求通过 HTTPS 或 localhost 访问才能使用摄像头');
+        err.statusLabel = '需 HTTPS 访问';
+        handleTrackingError(err);
+        return;
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        const err = new Error('当前浏览器不支持摄像头 API，请使用最新版 Chrome / Edge / Safari');
+        err.statusLabel = '浏览器不支持';
+        handleTrackingError(err);
+        return;
+    }
+
+    // 1. 先请求摄像头并显示实时画面，避免黑框等待
+    updateLoading('正在请求摄像头权限...');
+    permissionHintTimer = setTimeout(() => {
+        updateLoading('等待摄像头权限中，请在浏览器地址栏或弹窗中点击“允许”');
+        if (loadingActions) loadingActions.classList.add('visible');
+    }, 6000);
+
+    try {
+        await startCameraStream();
+    } catch (error) {
+        clearPermissionHintTimer();
+        handleTrackingError(error);
+        return;
+    }
+
+    clearPermissionHintTimer();
+    setStatus(cameraStatus, '已连接', 'active');
+    setStatus(handStatus, '模型加载中...', 'warning');
+    startFrameLoop();
+
+    // 摄像头已通，先淡出遮罩让用户立即看到实时画面与 3D 场景
+    loadingScreen.classList.add('hidden');
+
+    // 2. 加载 MediaPipe 脚本与模型（支持多 CDN 回退）
+    try {
+        await initMediaPipe();
+    } catch (error) {
+        console.error('手部识别模型加载失败:', error);
+        setStatus(handStatus, '模型加载失败', 'error');
+        setStatus(grabStatus, error.message || '请检查网络后重试', 'warning');
+        if (retryCameraBtn) retryCameraBtn.classList.add('visible');
+    }
+}
+
+async function startCameraStream() {
+    const constraintList = [
+        { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
+        { video: { facingMode: 'user' }, audio: false },
+        { video: true, audio: false }
+    ];
+
+    let lastError = null;
+    for (const constraints of constraintList) {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia(constraints);
+            activeStream = stream;
+            videoElement.srcObject = stream;
+            videoElement.setAttribute('playsinline', '');
+            videoElement.setAttribute('webkit-playsinline', '');
+            videoElement.muted = true;
+
+            await waitForVideoMetadata(videoElement);
+            await videoElement.play();
+            syncCanvasSize();
+            return;
+        } catch (err) {
+            lastError = err;
+            // 用户拒绝权限或无设备时直接终止，不重复弹窗
+            if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError' || err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError')) {
+                break;
+            }
+        }
+    }
+
+    throw lastError || new Error('无法开启摄像头');
+}
+
+function waitForVideoMetadata(video) {
+    if (video.readyState >= 1 && video.videoWidth > 0) {
+        return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+            cleanup();
+            resolve();
+        }, 5000);
+        const onLoaded = () => {
+            cleanup();
+            resolve();
+        };
+        const onError = (event) => {
+            cleanup();
+            reject(event instanceof Error ? event : new Error('视频流加载失败'));
+        };
+        const cleanup = () => {
+            clearTimeout(timeout);
+            video.removeEventListener('loadedmetadata', onLoaded);
+            video.removeEventListener('error', onError);
+        };
+        video.addEventListener('loadedmetadata', onLoaded, { once: true });
+        video.addEventListener('error', onError, { once: true });
+    });
+}
+
+function syncCanvasSize() {
+    const width = videoElement.videoWidth || 640;
+    const height = videoElement.videoHeight || 480;
+    if (canvasElement.width !== width || canvasElement.height !== height) {
+        canvasElement.width = width;
+        canvasElement.height = height;
+    }
+}
+
+function loadScript(url, timeoutMs = 12000) {
+    return new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = url;
+        script.crossOrigin = 'anonymous';
+        script.async = true;
+
+        const timer = setTimeout(() => {
+            script.remove();
+            reject(new Error(`加载超时: ${url}`));
+        }, timeoutMs);
+
+        script.onload = () => {
+            clearTimeout(timer);
+            resolve(url);
+        };
+        script.onerror = () => {
+            clearTimeout(timer);
+            script.remove();
+            reject(new Error(`加载失败: ${url}`));
+        };
+        document.head.appendChild(script);
+    });
+}
+
+async function ensureMediaPipeScripts() {
+    if (typeof window.Hands === 'function' && activeHandsCdnBase) {
+        return activeHandsCdnBase;
+    }
+
+    let lastError = null;
+    for (const cdnBase of MEDIAPIPE_CDN_BASES) {
+        const handsBase = `${cdnBase}/@mediapipe/hands@${MEDIAPIPE_HANDS_VERSION}`;
+        const drawingBase = `${cdnBase}/@mediapipe/drawing_utils@${MEDIAPIPE_DRAWING_VERSION}`;
+        try {
+            if (typeof window.Hands !== 'function') {
+                await loadScript(`${handsBase}/hands.js`, 12000);
+            }
+            if (typeof window.Hands !== 'function') {
+                throw new Error('Hands 脚本未正确初始化');
+            }
+            if (typeof window.drawConnectors !== 'function' || typeof window.drawLandmarks !== 'function') {
+                try {
+                    await loadScript(`${drawingBase}/drawing_utils.js`, 8000);
+                } catch (drawErr) {
+                    console.warn('drawing_utils 加载失败，将使用内置骨架绘制:', drawErr);
+                }
+            }
+            activeHandsCdnBase = handsBase;
+            return handsBase;
+        } catch (err) {
+            console.warn(`CDN 不可用 (${cdnBase}):`, err);
+            lastError = err;
+        }
+    }
+
+    throw lastError || new Error('无法从 CDN 加载 MediaPipe Hands');
+}
+
+async function initMediaPipe() {
+    syncCanvasSize();
+    const handsBase = await ensureMediaPipeScripts();
+
+    const hands = new window.Hands({
+        locateFile: (file) => `${handsBase}/${file}`
     });
 
     hands.setOptions({
         maxNumHands: 2,
-        modelComplexity: 1,  // 高精度模式
-        minDetectionConfidence: 0.6,
+        modelComplexity: 0,  // lite 模型：下载更快、桌面/移动端帧率更稳
+        minDetectionConfidence: 0.5,
         minTrackingConfidence: 0.5
     });
 
     hands.onResults(onHandResults);
+    handsInstance = hands;
 
-    updateLoading('正在请求摄像头权限...');
+    if (typeof hands.initialize === 'function') {
+        await hands.initialize();
+    }
 
-    const camera = new Camera(videoElement, {
-        onFrame: async () => {
-            await hands.send({ image: videoElement });
-        },
-        facingMode: 'user'
-    });
+    isModelReady = true;
+    if (!isFirstResultReceived) {
+        setStatus(handStatus, '已就绪 · 未识别到手', 'warning');
+    }
+}
 
-    await camera.start();
+function startFrameLoop() {
+    if (isLoopRunning) return;
+    isLoopRunning = true;
+    lastVideoTime = -1;
 
-    cameraStatus.textContent = '已连接';
-    cameraStatus.classList.add('active');
+    const tick = () => {
+        if (!isLoopRunning) return;
 
-    loadingScreen.classList.add('hidden');
+        if (videoElement.readyState >= 2 && videoElement.videoWidth > 0) {
+            syncCanvasSize();
+
+            // 模型就绪前先直接渲染实时摄像头画面，方便用户确认取景和光线
+            if (!isModelReady || !handsInstance) {
+                drawCameraFrame(videoElement);
+            } else if (!isProcessingFrame && videoElement.currentTime !== lastVideoTime) {
+                lastVideoTime = videoElement.currentTime;
+                isProcessingFrame = true;
+                handsInstance.send({ image: videoElement })
+                    .then(() => {
+                        consecutiveSendErrors = 0;
+                    })
+                    .catch((err) => {
+                        consecutiveSendErrors++;
+                        console.error('手势帧处理异常:', err);
+                        drawCameraFrame(videoElement);
+                        if (consecutiveSendErrors >= 10) {
+                            setStatus(handStatus, '识别异常 · 请重试', 'error');
+                            if (retryCameraBtn) retryCameraBtn.classList.add('visible');
+                        }
+                    })
+                    .finally(() => {
+                        isProcessingFrame = false;
+                    });
+            }
+        }
+
+        loopRafId = requestAnimationFrame(tick);
+    };
+
+    loopRafId = requestAnimationFrame(tick);
+}
+
+function stopTracking() {
+    isLoopRunning = false;
+    isProcessingFrame = false;
+    clearPermissionHintTimer();
+
+    if (loopRafId !== null) {
+        cancelAnimationFrame(loopRafId);
+        loopRafId = null;
+    }
+
+    if (handsInstance && typeof handsInstance.close === 'function') {
+        try {
+            handsInstance.close();
+        } catch (e) {
+            console.warn('关闭 Hands 实例时出错:', e);
+        }
+    }
+    handsInstance = null;
+
+    if (activeStream) {
+        activeStream.getTracks().forEach(track => track.stop());
+        activeStream = null;
+    }
+    videoElement.srcObject = null;
+}
+
+function handleTrackingError(error) {
+    console.error('摄像头/手势初始化失败:', error);
+    let label = error && error.statusLabel ? error.statusLabel : '连接失败';
+    let message = error && error.message ? error.message : String(error);
+
+    if (error && (error.name === 'NotAllowedError' || error.name === 'PermissionDeniedError')) {
+        label = '权限被拒绝';
+        message = '请在浏览器地址栏允许访问摄像头，然后点击“重试摄像头”';
+    } else if (error && (error.name === 'NotFoundError' || error.name === 'DevicesNotFoundError')) {
+        label = '未检测到摄像头';
+        message = '未找到可用摄像头设备，请连接摄像头或先预览 3D 场景';
+    } else if (error && (error.name === 'NotReadableError' || error.name === 'TrackStartError')) {
+        label = '摄像头被占用';
+        message = '摄像头正被其他应用占用，关闭后点击“重试摄像头”';
+    }
+
+    setStatus(cameraStatus, label, 'error');
+    setStatus(handStatus, '未启动', 'warning');
+    setStatus(grabStatus, '可先手动切换视角', '');
+    loadingScreen.classList.add('is-error');
+    if (loadingTitle) loadingTitle.textContent = label;
+    updateLoading(message);
+    showRetryControls(true);
 }
 
 // ==================== 手部检测结果 ====================
-function onHandResults(results) {
+function drawCameraFrame(imageSource) {
     canvasCtx.save();
     canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
-    canvasCtx.fillStyle = 'rgba(2, 3, 10, 0.56)';
+    if (imageSource) {
+        canvasCtx.drawImage(imageSource, 0, 0, canvasElement.width, canvasElement.height);
+        canvasCtx.fillStyle = 'rgba(2, 3, 10, 0.24)';
+    } else {
+        canvasCtx.fillStyle = 'rgba(2, 3, 10, 0.56)';
+    }
     canvasCtx.fillRect(0, 0, canvasElement.width, canvasElement.height);
+    canvasCtx.restore();
+}
+
+function onHandResults(results) {
+    isFirstResultReceived = true;
+    drawCameraFrame(results && results.image ? results.image : videoElement);
+
+    canvasCtx.save();
 
     if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
         const hands = results.multiHandLandmarks.slice(0, 2);
@@ -148,10 +505,8 @@ function onHandResults(results) {
 
         if (!isHandDetected) {
             isHandDetected = true;
-            handStatus.classList.add('active');
-            handStatus.classList.remove('warning');
         }
-        handStatus.textContent = `已识别到 ${hands.length} 只手`;
+        setStatus(handStatus, `已识别到 ${hands.length} 只手`, 'active');
 
         // 处理手势
         processGestures(hands);
@@ -161,10 +516,8 @@ function onHandResults(results) {
     } else {
         if (isHandDetected) {
             isHandDetected = false;
-            handStatus.textContent = '未识别到手';
-            handStatus.classList.remove('active');
-            handStatus.classList.add('warning');
         }
+        setStatus(handStatus, '已就绪 · 未识别到手', 'warning');
         rotationVelocity = { x: 0, y: 0 };
         smoothedRotation.x *= 0.7;
         smoothedRotation.y *= 0.7;
@@ -175,8 +528,7 @@ function onHandResults(results) {
         lastPinchPoint = null;
         isTwoHandPinching = false;
         lastTwoHandGesture = null;
-        grabStatus.textContent = '待命';
-        grabStatus.classList.remove('active');
+        setStatus(grabStatus, '待命', '');
         currentLandmarks = null;
     }
 
@@ -184,18 +536,39 @@ function onHandResults(results) {
 }
 
 function drawHandSkeleton(landmarks, handIndex) {
-    const connectorColor = handIndex === 0 ? 'rgba(134, 248, 255, 0.82)' : 'rgba(255, 210, 138, 0.82)';
+    const connectorColor = handIndex === 0 ? 'rgba(134, 248, 255, 0.88)' : 'rgba(255, 210, 138, 0.88)';
     const pointColor = handIndex === 0 ? '#86f8ff' : '#ffd28a';
+    const connections = window.HAND_CONNECTIONS || FALLBACK_HAND_CONNECTIONS;
 
-    drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, {
-        color: connectorColor,
-        lineWidth: 2.5
-    });
-    drawLandmarks(canvasCtx, landmarks, {
-        color: pointColor,
-        lineWidth: 1,
-        radius: 3
-    });
+    if (typeof window.drawConnectors === 'function' && typeof window.drawLandmarks === 'function') {
+        window.drawConnectors(canvasCtx, landmarks, connections, {
+            color: connectorColor,
+            lineWidth: 2.5
+        });
+        window.drawLandmarks(canvasCtx, landmarks, {
+            color: pointColor,
+            lineWidth: 1,
+            radius: 3
+        });
+    } else {
+        canvasCtx.strokeStyle = connectorColor;
+        canvasCtx.lineWidth = 2.5;
+        connections.forEach(([startIdx, endIdx]) => {
+            const a = landmarks[startIdx];
+            const b = landmarks[endIdx];
+            if (!a || !b) return;
+            canvasCtx.beginPath();
+            canvasCtx.moveTo(a.x * canvasElement.width, a.y * canvasElement.height);
+            canvasCtx.lineTo(b.x * canvasElement.width, b.y * canvasElement.height);
+            canvasCtx.stroke();
+        });
+        canvasCtx.fillStyle = pointColor;
+        landmarks.forEach(pt => {
+            canvasCtx.beginPath();
+            canvasCtx.arc(pt.x * canvasElement.width, pt.y * canvasElement.height, 3, 0, Math.PI * 2);
+            canvasCtx.fill();
+        });
+    }
 
     [4, 8].forEach(idx => {
         const p = landmarks[idx];
@@ -635,3 +1008,5 @@ document.addEventListener('DOMContentLoaded', init);
 window.addEventListener('resize', () => {
     if (universeScene) universeScene.onWindowResize();
 });
+
+window.addEventListener('beforeunload', stopTracking);

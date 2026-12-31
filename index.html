@@ -19,14 +19,26 @@
             border-radius: 8px;
             z-index: 100;
             transform: scaleX(-1);
+            object-fit: cover;
+            background: rgba(2, 3, 10, 0.72);
             box-shadow: 0 18px 60px rgba(0, 0, 0, 0.45), 0 0 24px rgba(134, 248, 255, 0.16);
         }
 
-        #webcam { display: none; }
+        #webcam {
+            position: fixed;
+            left: -9999px;
+            top: -9999px;
+            width: 1px;
+            height: 1px;
+            opacity: 0;
+            pointer-events: none;
+        }
 
         #status-panel {
             position: fixed; top: 20px; left: 20px;
             width: 260px;
+            max-height: calc(100vh - 96px);
+            overflow-y: auto;
             background: rgba(4, 8, 18, 0.78);
             border: 1px solid rgba(134, 248, 255, 0.24);
             border-radius: 8px;
@@ -38,16 +50,16 @@
 
         #status-panel h2 { text-align: center; margin-bottom: 15px; color: #86f8ff; font-size: 18px; }
 
-        .status-group { margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid rgba(255,255,255,0.1); }
+        .status-group { margin-bottom: 10px; padding-bottom: 6px; border-bottom: 1px solid rgba(255,255,255,0.1); }
         .status-label { font-size: 11px; color: #9ea8bd; margin-bottom: 3px; }
         .status-value { font-size: 14px; color: #86f8ff; font-weight: bold; }
         .status-value.active { color: #9dffac; }
         .status-value.warning { color: #ffcf72; }
         .status-value.error { color: #ff6b9c; }
 
-        .control-tips { margin-top: 15px; padding-top: 10px; border-top: 1px solid rgba(134,248,255,0.24); }
-        .control-tips h3 { font-size: 13px; color: #ffd28a; margin-bottom: 8px; }
-        .control-tips ul { list-style: none; font-size: 11px; line-height: 1.6; color: #bdc7d8; }
+        .control-tips { margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(134,248,255,0.24); }
+        .control-tips h3 { font-size: 13px; color: #ffd28a; margin-bottom: 6px; }
+        .control-tips ul { list-style: none; font-size: 11px; line-height: 1.5; color: #bdc7d8; }
 
         #view-panel {
             position: fixed;
@@ -96,17 +108,60 @@
             margin: 0 auto 15px;
             animation: spin 1s linear infinite;
         }
+        #loading-screen.is-error .loading-spinner { display: none; }
         @keyframes spin { to { transform: rotate(360deg); } }
 
-        .loading-content { text-align: center; }
+        .loading-content { text-align: center; max-width: 420px; padding: 0 20px; }
         .loading-content h2 { color: #86f8ff; font-size: 20px; margin-bottom: 8px; }
-        .loading-content p { color: #9ea8bd; font-size: 13px; }
+        .loading-content p { color: #9ea8bd; font-size: 13px; line-height: 1.6; }
+
+        #loading-actions {
+            display: none;
+            justify-content: center;
+            gap: 10px;
+            margin-top: 18px;
+        }
+        #loading-actions.visible { display: flex; }
+        #loading-actions button {
+            height: 34px;
+            padding: 0 14px;
+            border: 1px solid rgba(134, 248, 255, 0.45);
+            border-radius: 8px;
+            background: rgba(4, 8, 18, 0.85);
+            color: #86f8ff;
+            font: inherit;
+            font-size: 12px;
+            cursor: pointer;
+        }
+        #loading-actions button:hover {
+            color: #02030a;
+            background: #86f8ff;
+        }
+
+        #retry-camera-btn {
+            display: none;
+            width: 100%;
+            height: 32px;
+            margin-top: 10px;
+            border: 1px solid rgba(134, 248, 255, 0.4);
+            border-radius: 8px;
+            background: rgba(134, 248, 255, 0.12);
+            color: #86f8ff;
+            font: inherit;
+            font-size: 12px;
+            cursor: pointer;
+        }
+        #retry-camera-btn.visible { display: block; }
+        #retry-camera-btn:hover {
+            color: #02030a;
+            background: #86f8ff;
+        }
 
         #version-number {
             position: fixed;
             left: 20px;
-            bottom: 10px;
-            font-size: 12px;
+            bottom: 8px;
+            font-size: 11px;
             color: rgba(255, 255, 255, 0.4);
             z-index: 100;
             pointer-events: none;
@@ -140,13 +195,14 @@
     <video id="webcam" autoplay playsinline webkit-playsinline muted></video>
     <canvas id="output_canvas"></canvas>
 
-    <div id="version-number">v0.0.6</div>
+    <div id="version-number">v0.0.7</div>
 
     <div id="status-panel">
         <h2>宇宙探索器</h2>
         <div class="status-group">
             <div class="status-label">摄像头状态</div>
             <div id="camera-status" class="status-value">正在请求权限...</div>
+            <button type="button" id="retry-camera-btn">重试开启摄像头</button>
         </div>
         <div class="status-group">
             <div class="status-label">手部识别</div>
@@ -200,15 +256,16 @@
     <div id="loading-screen">
         <div class="loading-content">
             <div class="loading-spinner"></div>
-            <h2>正在初始化宇宙探索器</h2>
+            <h2 id="loading-title">正在初始化宇宙探索器</h2>
             <p id="loading-message">正在加载 3D 场景...</p>
+            <div id="loading-actions">
+                <button type="button" id="loading-retry-btn">重试摄像头</button>
+                <button type="button" id="loading-skip-btn">先预览 3D 场景</button>
+            </div>
         </div>
     </div>
 
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
 
     <script src="universeScene.js"></script>
     <script src="main.js"></script>
